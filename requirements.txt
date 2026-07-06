@@ -1,0 +1,30 @@
+# Full runtime deps for dinotxt_poc.py / insid3_text_seg.py, for running
+# WITHOUT the pytorch22.04.sif container (bare venv/conda). If you're using
+# the container instead, use that and ignore this file -- the two are
+# alternatives, not additive (the .sif already bundles all of this at
+# pinned, CUDA-matched versions).
+#
+# dinov3 itself is not pip-installed -- it's used in-place via
+# sys.path.insert(0, REPO_DIR) against the vendored dinov3/ clone
+# (see README.md "Setup"). Its own dependency list is dinov3/requirements.txt.
+
+--extra-index-url https://download.pytorch.org/whl/cu121
+torch==2.5.1+cu121
+torchvision==0.20.1+cu121
+torchaudio==2.5.1+cu121
+
+numpy
+pillow
+matplotlib
+scipy
+
+# clustering backend for insid3_text_seg.py (AgglomerativeClustering)
+scikit-learn
+
+# dino.txt's BPE tokenizer (vendored CLIP tokenizer) needs these
+ftfy
+regex
+
+# AnyUp upsampler is loaded at runtime via torch.hub.load("wimmerth/anyup", ...);
+# use_natten=True requires natten's fused neighborhood-attention CUDA kernels
+natten

@@ -1,0 +1,6 @@
+*.pth
+*.sif
+*.err
+*.out
+dinov3/
+__pycache__/
