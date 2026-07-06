@@ -9,7 +9,7 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --time=00:30:00
 
-SCRIPT_DIR="/home/create.aau.dk/az66ep/workspace/insid3.txt"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONTAINER="${SCRIPT_DIR}/pytorch22.04.sif"
 
 CUDA_BIND=""

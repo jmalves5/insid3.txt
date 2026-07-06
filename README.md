@@ -95,7 +95,6 @@ Edit `PATCH_QUERIES` (in `dinotxt_poc.py`) or `QUERIES` (in `insid3_text_seg.py`
 
 ## Notes
 
-- Both scripts hardcode `BASE_DIR = "/home/create.aau.dk/az66ep/workspace/insid3.txt"` — update if relocating.
 - `SVD_COMPONENTS = 500` in `insid3_text_seg.py` matches INSID3's default (`models/insid3.py`, `opts.py --svd-comps`) and the dinotxt patch-aligned space's dimensionality (1024), so no scaling is needed.
 - `TAU = 0.6` in `insid3_text_seg.py` matches INSID3's own clustering default (`models/insid3.py`, `opts.py --tau`).
 - Known limitation: clustering quality in `insid3_text_seg.py` depends only on the image and `tau`, not the query — if a queried concept was never split into its own cluster at that threshold, no amount of good text scoring recovers it.

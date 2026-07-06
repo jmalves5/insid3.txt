@@ -32,7 +32,7 @@ import numpy as np
 from PIL import Image
 import matplotlib.pyplot as plt
 
-BASE_DIR  = "/home/create.aau.dk/az66ep/workspace/insid3.txt"
+BASE_DIR  = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR  = os.path.join(BASE_DIR, "dinov3")
 IMAGE_DIR = os.path.join(BASE_DIR, "images")
 OUT_DIR   = os.path.join(BASE_DIR, "outputs")
