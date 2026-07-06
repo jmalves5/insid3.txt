@@ -2,7 +2,7 @@
 #SBATCH --job-name=dinotxt_poc
 #SBATCH --output=dinotxt_poc_%j.out
 #SBATCH --error=dinotxt_poc_%j.err
-#SBATCH --nodelist=a768-l40s-06
+#SBATCH --nodelist=a768-l40s-05
 #SBATCH --partition=prioritized
 #SBATCH --gres=gpu:1
 #SBATCH --mem=24G

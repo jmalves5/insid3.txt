@@ -7,7 +7,7 @@ Two proof-of-concept scripts explore Meta's `dino.txt`-aligned DINOv3 (a frozen 
 ## Contents
 
 - `dinotxt_poc.py` — PoC for DINOv3 <-> text alignment via the official dino.txt checkpoint. Demonstrates per-patch text-similarity heatmaps (patch-aligned half of the embedding space), upsampled to full pixel resolution with [AnyUp](https://github.com/wimmerth/anyup) for feature-aware (non-blocky) maps.
-- `insid3_text_seg.py` — Text-referenced in-context segmentation. Extends [INSID3](https://github.com/visinf/INSID3)'s approach (cluster DINOv3 patch features after removing a training-free positional bias, then match reference <-> target) by replacing the reference-image step with scoring clusters against a dino.txt text embedding. Clusters are swept across multiple granularities (`k=2..12`) per image, since the "right" segment size depends on the query (e.g. "horse" vs. "eye"); a per-pixel similarity heatmap is also produced as a fallback baseline for concepts that never form a coherent cluster.
+- `insid3_text_seg.py` — Text-referenced in-context segmentation. Reuses [INSID3](https://github.com/visinf/INSID3)'s positional-debiasing and cosine-distance-threshold clustering (`tau`, `n_clusters=None`) as-is, but replaces its reference-image + mask matching step with scoring each resulting cluster against a dino.txt text embedding, taking the single best-scoring cluster as the mask.
 - `dinov3/` — vendored clone of [facebookresearch/dinov3](https://github.com/facebookresearch/dinov3) (git-ignored, not committed here).
 - `images/` — sample input images (`car.jpeg`, `horse.jpeg`, `horse_face.jpeg`, `house.jpg`).
 - `outputs/` — generated figures (`dinotxt_patch_similarity.png`, `insid3_text_seg.png`), git-ignored.
@@ -48,13 +48,14 @@ ViT patch tokens carry a positional bias baked in by the architecture (e.g. from
 2. Mean-center those tokens and take the SVD; the top `SVD_COMPONENTS` (500) right-singular vectors span the "positional subspace" (`compute_positional_basis`). 500 matches INSID3's own default and happens to equal the dinotxt patch-aligned space's dimensionality (1024) at half-scale — no rescaling needed between the two setups.
 3. For every real image, project each patch token onto that subspace and subtract it out (`debias`), leaving features that vary mostly with content rather than position.
 
-### Clustering sweep + text scoring
+### Clustering (INSID3's own mechanism) + text scoring
 
 With debiased, full-resolution patch features in hand, `insid3_text_seg.py` does unsupervised segmentation and only then brings in the text query:
 
-1. **Cluster once per image, independent of query** (`cluster_sweep`): downsample the debiased feature map to a `16x16` grid for tractability, then run agglomerative clustering at every `k` in `2..12`. This sweep is the expensive step, so it's computed once and reused for every text query on that image.
-2. **Score against text, per query** (`score_against_text`): for a given query's patch-aligned text embedding, compute the mean feature of every cluster at every `k`, cosine-similarity it against the text embedding, and keep the single best-scoring `(k, cluster)` pair as the segmentation mask. Sweeping `k` matters because the right segment granularity is query-dependent — "horse" wants a coarse cluster covering the whole animal, "eye" wants a fine one that isolates just that region; no single fixed `k` gets both right.
-3. **Fallback baseline**: a raw per-pixel cosine-similarity heatmap between text and (non-clustered) patch features is also computed, as a sanity check for cases where the queried concept never emerges as a coherent cluster at any granularity — clustering quality is set purely by the image, so text scoring can't rescue a concept that was never a coherent segment to begin with.
+1. **Cluster once per image, independent of query** (`cluster_image`): downsample the debiased feature map to a `16x16` grid for tractability (agglomerative clustering with a precomputed distance matrix is quadratic in point count, so 256 points is the tractable regime, not 262,144 pixels), then run the *same* clustering INSID3 itself uses (`utils/clustering.py`'s `agglomerative_clustering`): cosine-distance agglomerative clustering with `n_clusters=None` and a fixed `distance_threshold = 1 - tau`. The number of resulting clusters `K` is therefore whatever the threshold produces for that particular image — not chosen ahead of time, and not swept. This is the expensive step, so it's computed once and reused for every text query on that image.
+2. **Score against text, per query** (`score_against_text`): for a given query's patch-aligned text embedding, compute the mean feature of every one of the `K` clusters, cosine-similarity it against the text embedding, and keep the single best-scoring cluster as the segmentation mask.
+
+This differs from real INSID3's own selection step, which is more involved: INSID3 first restricts candidates via forward/backward matching against a *reference mask*, picks a seed cluster by similarity to the reference prototype, then merges in additional clusters whose combined (cross-similarity x intra-similarity x area-weight) score exceeds a `merge_threshold` — so its final mask can be a union of several clusters. `insid3_text_seg.py` has no reference mask to drive that localization/merging step, so it substitutes a simpler rule: single best-scoring cluster, unmerged. The clustering algorithm itself (the `tau`-threshold step) is otherwise an unmodified reuse of INSID3's.
 
 ### Why dino.txt bridges INSID3 to text queries
 
@@ -96,4 +97,5 @@ Edit `PATCH_QUERIES` (in `dinotxt_poc.py`) or `QUERIES` (in `insid3_text_seg.py`
 
 - Both scripts hardcode `BASE_DIR = "/home/create.aau.dk/az66ep/workspace/insid3.txt"` — update if relocating.
 - `SVD_COMPONENTS = 500` in `insid3_text_seg.py` matches INSID3's default (`models/insid3.py`, `opts.py --svd-comps`) and the dinotxt patch-aligned space's dimensionality (1024), so no scaling is needed.
-- Known limitation: clustering quality in `insid3_text_seg.py` depends only on the image, not the query — if a queried concept never forms a coherent cluster at any granularity in the sweep, no amount of text scoring recovers it. The per-pixel heatmap output is the fallback for that failure mode.
+- `TAU = 0.6` in `insid3_text_seg.py` matches INSID3's own clustering default (`models/insid3.py`, `opts.py --tau`).
+- Known limitation: clustering quality in `insid3_text_seg.py` depends only on the image and `tau`, not the query — if a queried concept was never split into its own cluster at that threshold, no amount of good text scoring recovers it.

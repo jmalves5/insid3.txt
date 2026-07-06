@@ -2,7 +2,7 @@
 #SBATCH --job-name=insid3_text_seg
 #SBATCH --output=insid3_text_seg_%j.out
 #SBATCH --error=insid3_text_seg_%j.err
-#SBATCH --nodelist=a768-l40s-06
+#SBATCH --nodelist=a768-l40s-05
 #SBATCH --partition=prioritized
 #SBATCH --gres=gpu:1
 #SBATCH --mem=24G

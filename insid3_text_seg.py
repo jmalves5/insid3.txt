@@ -21,24 +21,21 @@ the text". Concretely:
   2. Cluster the (debiased) full-resolution tokens, unsupervised -- identical
      positional-debiasing trick as dino_pca_viz.py (SVD subspace estimated
      from a noise image), but using dinotxt's patch tokens so the clustering
-     happens in the same space the text will be scored against. This is done
-     ONCE per image, across multiple granularities (a sweep over n_clusters),
-     since clustering itself doesn't depend on the text query.
+     happens in the same space the text will be scored against. This uses
+     INSID3's own clustering mechanism (utils/clustering.py
+     agglomerative_clustering): cosine-distance agglomerative clustering
+     with a fixed distance_threshold (n_clusters=None), so the number of
+     clusters K is however many the tau threshold produces for that image --
+     not chosen ahead of time. Done ONCE per image, since clustering itself
+     doesn't depend on the text query.
   3. Encode each text query -> patch-aligned embedding.
-  4. For each query, score EVERY cluster from EVERY granularity in the sweep
-     by cosine similarity between the cluster's mean feature and the text
-     embedding. Take the best-scoring (granularity, cluster) pair.
+  4. For each query, score every cluster from that one clustering by cosine
+     similarity between the cluster's mean feature and the text embedding.
+     Take the single best-scoring cluster.
 
-Sweeping granularities instead of fixing one n_clusters matters because the
-"right" segment size depends on the query: "horse" wants a coarse cut,
-"eye" wants a fine one. A single fixed n_clusters can only get one of these
-right.
-
-Caveat (same one flagged in conversation before writing this): clustering
-quality is still set by the image alone, independent of the query -- if the
-queried concept was never a coherent cluster at ANY granularity, no amount
-of good text scoring recovers it. The per-pixel similarity heatmap (also
-computed below) is the fallback baseline for exactly that failure mode.
+Caveat: clustering quality is still set by the image (and tau) alone,
+independent of the query -- if the queried concept was never split into its
+own cluster at that threshold, no amount of good text scoring recovers it.
 
 Expected folder layout:
   insid3.txt/
@@ -72,7 +69,9 @@ SVD_COMPONENTS   = 500    # positional subspace rank to remove. Verified INSID3 
                            # default ViT-L backbone -- matches our dinotxt patch-aligned
                            # space's dim (1024) directly, no scaling needed.
 CLUSTER_GRID     = 16     # downsample to this x this grid before clustering (tractability)
-K_SWEEP          = range(2, 13)   # candidate cluster counts searched per image
+TAU              = 0.6    # cosine-similarity clustering threshold. INSID3 default
+                           # (models/insid3.py, opts.py --tau); clusters split below
+                           # cosine distance (1 - tau), n_clusters is NOT fixed.
 DEVICE           = "cuda" if torch.cuda.is_available() else "cpu"
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -170,52 +169,63 @@ def debias(tokens: torch.Tensor, Vh: torch.Tensor) -> torch.Tensor:
     return flat.reshape(Hp, Wp, D)
 
 
-def cluster_sweep(tokens: torch.Tensor, k_values) -> dict:
+def cluster_image(tokens: torch.Tensor, tau: float) -> dict:
     """
-    Cluster the (downsampled) tokens at every granularity in k_values, ONCE,
-    independent of any text query -- only score_against_text() below varies
-    per query, so this is computed once per image and reused for every query.
+    Cluster the (downsampled) tokens ONCE per image, independent of any text
+    query -- only score_against_text() below varies per query, so this is
+    computed once per image and reused for every query.
+
+    Matches INSID3's own agglomerative_clustering (utils/clustering.py):
+    cosine-distance agglomerative clustering with a fixed distance_threshold
+    (n_clusters=None), so the resulting number of clusters K is whatever the
+    tau threshold produces for this particular image -- not chosen upfront.
 
     tokens: [Hp, Wp, D] debiased tokens (any resolution -- downsampled below)
+    tau: similarity threshold; clusters split below cosine distance (1 - tau)
     """
     Hp, Wp, D = tokens.shape
     hp, wp = min(Hp, CLUSTER_GRID), min(Wp, CLUSTER_GRID)
 
     small = F.interpolate(
         tokens.permute(2, 0, 1).unsqueeze(0), size=(hp, wp), mode="bilinear", align_corners=False
-    ).squeeze(0).permute(1, 2, 0).reshape(-1, D).cpu().numpy()   # [hp*wp, D]
+    ).squeeze(0).permute(1, 2, 0).reshape(-1, D)   # [hp*wp, D]
+    small = F.normalize(small, dim=-1)
 
-    labels_per_k = {
-        k: AgglomerativeClustering(n_clusters=k).fit_predict(small)
-        for k in k_values if k < small.shape[0]
-    }
-    return {"small": small, "labels_per_k": labels_per_k, "hp": hp, "wp": wp, "Hp": Hp, "Wp": Wp}
+    sim = (small @ small.T).clamp(-1, 1)
+    dist = (1.0 - sim).cpu().numpy()
+    labels = AgglomerativeClustering(
+        n_clusters=None, metric="precomputed", linkage="average",
+        distance_threshold=1.0 - tau,
+    ).fit_predict(dist)
+    K = int(labels.max()) + 1
+
+    return {"small": small.cpu().numpy(), "labels": labels, "K": K, "hp": hp, "wp": wp, "Hp": Hp, "Wp": Wp}
 
 
-def score_against_text(sweep: dict, text_feat: np.ndarray) -> dict:
+def score_against_text(cluster: dict, text_feat: np.ndarray) -> dict:
     """
-    Score every cluster at every granularity from a precomputed cluster_sweep
-    against text_feat, return the single best-matching (k, cluster) as a mask.
+    Score every cluster from a precomputed cluster_image() result against
+    text_feat, return the single best-matching cluster as a mask.
 
-    Returns dict with: score, k, mask (bool [Hp, Wp], full resolution)
+    Returns dict with: score, cluster, K, mask (bool [Hp, Wp], full resolution)
     """
-    small = sweep["small"]
+    small, labels = cluster["small"], cluster["labels"]
     best = {"score": -np.inf}
-    for k, labels in sweep["labels_per_k"].items():
-        for c in range(k):
-            member = labels == c
-            if not member.any():
-                continue
-            mean_feat = small[member].mean(axis=0)
-            mean_feat = mean_feat / (np.linalg.norm(mean_feat) + 1e-8)
-            score = float(mean_feat @ text_feat)
-            if score > best["score"]:
-                best = {"score": score, "k": k, "labels_small": labels, "cluster": c}
+    for c in range(cluster["K"]):
+        member = labels == c
+        if not member.any():
+            continue
+        mean_feat = small[member].mean(axis=0)
+        mean_feat = mean_feat / (np.linalg.norm(mean_feat) + 1e-8)
+        score = float(mean_feat @ text_feat)
+        if score > best["score"]:
+            best = {"score": score, "cluster": c}
 
-    label_map = torch.from_numpy((best["labels_small"] == best["cluster"]).astype(np.float32))
-    label_map = label_map.reshape(1, 1, sweep["hp"], sweep["wp"])
-    mask = F.interpolate(label_map, size=(sweep["Hp"], sweep["Wp"]), mode="nearest").squeeze().bool().numpy()
+    label_map = torch.from_numpy((labels == best["cluster"]).astype(np.float32))
+    label_map = label_map.reshape(1, 1, cluster["hp"], cluster["wp"])
+    mask = F.interpolate(label_map, size=(cluster["Hp"], cluster["Wp"]), mode="nearest").squeeze().bool().numpy()
     best["mask"] = mask
+    best["K"] = cluster["K"]
     return best
 
 
@@ -248,7 +258,8 @@ for i, fpath in enumerate(files):
     patch_tokens = upsample_patch_tokens(img_norm, patch_tokens)  # [RESOLUTION, RESOLUTION, D]
     patch_tokens = debias(patch_tokens, pos_basis)                # [RESOLUTION, RESOLUTION, D]
 
-    sweep = cluster_sweep(patch_tokens, K_SWEEP)   # once per image, reused below
+    cluster = cluster_image(patch_tokens, TAU)   # once per image, reused below
+    print(f"    found {cluster['K']} clusters at tau={TAU}")
 
     display_img = img_pil.resize((RESOLUTION, RESOLUTION))
     axes[i, 0].imshow(display_img)
@@ -256,13 +267,13 @@ for i, fpath in enumerate(files):
     axes[i, 0].axis("off")
 
     for q, query in enumerate(QUERIES):
-        result = score_against_text(sweep, query_feats[query])
-        print(f"    '{query}': k={result['k']} clusters, cosine sim={result['score']:.3f}")
+        result = score_against_text(cluster, query_feats[query])
+        print(f"    '{query}': cluster {result['cluster']}/{result['K']}, cosine sim={result['score']:.3f}")
 
         overlay = np.array(display_img).astype(np.float32) / 255.0
         overlay[~result["mask"]] *= 0.25   # mask is already at full pixel resolution
         axes[i, q + 1].imshow(overlay)
-        axes[i, q + 1].set_title(f"'{query}'\nk={result['k']}, sim={result['score']:.2f}", fontsize=8)
+        axes[i, q + 1].set_title(f"'{query}'\nsim={result['score']:.2f}", fontsize=8)
         axes[i, q + 1].axis("off")
 
 fig.suptitle("Text-referenced in-context segmentation (dino.txt + INSID3-style clustering)",
